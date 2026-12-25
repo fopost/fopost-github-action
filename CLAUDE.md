@@ -102,7 +102,7 @@ Inherited from `@fopost/sdk` (read that repo before changing request shapes):
 `@fopost/sdk` is published on npm, so `npm ci` resolves it normally — no
 CI-from-source shim is needed here.
 
-The manifest declares `^0.6.0`. Bump `package.json`, run `npm install` to refresh the
+The manifest declares `^0.9.1`. Bump `package.json`, run `npm install` to refresh the
 lockfile, and rebuild `dist/` in the same commit whenever the floor moves.
 
 Historical note: the brief for this repo said `^0.1`, but npm only ever carried the
