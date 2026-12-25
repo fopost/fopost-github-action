@@ -31964,7 +31964,7 @@ var HttpClient = class {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }
-  async request(method, path, body, query) {
+  async request(method, path, body, query, extraHeaders) {
     const url = new URL(this.baseUrl + path);
     if (query) {
       for (const [k, v] of Object.entries(query)) {
@@ -31982,6 +31982,7 @@ var HttpClient = class {
       "User-Agent": "@fopost/sdk"
     };
     if (!isForm) headers["Content-Type"] = "application/json";
+    Object.assign(headers, extraHeaders);
     const res = await this.fetchImpl(url.toString(), {
       method,
       headers,
@@ -32045,8 +32046,17 @@ var FoPost = class {
   knowledge;
   activity;
   googleBusiness;
-  blog;
+  x;
   blogs;
+  queue;
+  connectSessions;
+  logs;
+  /** The REST side of webhooks; signature checks are the `webhooks.verify` export. */
+  webhooks;
+  automations;
+  designs;
+  fonts;
+  videoEdits;
   constructor(opts) {
     this.http = new HttpClient(opts);
     this.accounts = new AccountsResource(this.http);
@@ -32067,8 +32077,16 @@ var FoPost = class {
     this.knowledge = new KnowledgeResource(this.http);
     this.activity = new ActivityResource(this.http);
     this.googleBusiness = new GoogleBusinessResource(this.http);
-    this.blog = new BlogResource(this.http);
+    this.x = new XResource(this.http);
     this.blogs = new BlogsResource(this.http);
+    this.queue = new QueueResource(this.http);
+    this.connectSessions = new ConnectSessionsResource(this.http);
+    this.logs = new LogsResource(this.http);
+    this.webhooks = new WebhooksResource(this.http);
+    this.automations = new AutomationsResource(this.http);
+    this.designs = new DesignsResource(this.http);
+    this.fonts = new FontsResource(this.http);
+    this.videoEdits = new VideoEditsResource(this.http);
   }
 };
 var ActivityResource = class {
@@ -32160,6 +32178,7 @@ var PostsResource = class {
       status: input.status ?? "draft",
       content: input.content,
       schedule_at: input.scheduleAt,
+      schedule: input.schedule,
       accounts: input.accounts === void 0 ? void 0 : accountIds(input.accounts),
       account_group_id: input.accountGroupId,
       labels: input.labels,
@@ -32179,6 +32198,7 @@ var PostsResource = class {
     if (input.status !== void 0) body.status = input.status;
     if (input.content !== void 0) body.content = input.content;
     if (input.scheduleAt !== void 0) body.schedule_at = input.scheduleAt;
+    if (input.schedule !== void 0) body.schedule = input.schedule;
     if (input.accounts !== void 0) body.accounts = accountIds(input.accounts);
     if (input.labels !== void 0) body.labels = input.labels;
     if (input.title !== void 0) body.title = input.title;
@@ -32236,7 +32256,39 @@ var PostsResource = class {
   deliveries(id) {
     return this.http.get(`/v1/posts/${id}/deliveries`);
   }
+  /** Copies content, accounts, settings and labels into a new draft; schedule and delivery state are not carried over. */
+  duplicate(id) {
+    return this.http.post(`/v1/posts/${id}/duplicate`);
+  }
+  /** Takes a published post down from every network it is live on. */
+  unpublish(id) {
+    return this.http.post(`/v1/posts/${id}/unpublish`);
+  }
+  /** Every publish attempt for the post, with its per-account deliveries. */
+  publishRuns(id) {
+    return this.http.get(`/v1/posts/${id}/publish-runs`);
+  }
+  analytics(id) {
+    return this.http.get(`/v1/posts/${id}/analytics`);
+  }
+  /** Checks a CSV row by row without creating anything. */
+  bulkImportValidate(input) {
+    return this.http.post("/v1/posts/bulk-import/validate", bulkForm(input));
+  }
+  /** Creates a post per valid CSV row. */
+  bulkImportCommit(input) {
+    return this.http.post("/v1/posts/bulk-import/commit", bulkForm(input));
+  }
 };
+function bulkForm(input) {
+  const f = normalizeFile(input.file);
+  const form = new FormData();
+  form.append("workspace_id", input.workspaceId);
+  if (input.accounts?.length) form.append("accounts", input.accounts.join(","));
+  const blob = f.data instanceof Blob ? f.data : new Blob([f.data], { type: f.mimeType });
+  form.append("file", blob, f.filename);
+  return form;
+}
 var AccountsResource = class {
   constructor(http) {
     this.http = http;
@@ -32291,6 +32343,47 @@ var AccountsResource = class {
       workspace_id: input.workspaceId
     });
   }
+  /** Flips whether this is the primary account for its network in the workspace. */
+  togglePrimary(id) {
+    return this.http.post(`/v1/accounts/${id}/primary`);
+  }
+  /** Asks the network whether the stored credentials still work. */
+  validateCredentials(id) {
+    return this.http.post(`/v1/accounts/${id}/validate`);
+  }
+  refreshToken(id) {
+    return this.http.post(`/v1/accounts/${id}/refresh-token`);
+  }
+  /** Follower and reach snapshots over time, newest first. */
+  analyticsHistory(id, params = {}) {
+    return this.http.get(`/v1/accounts/${id}/analytics`, {
+      limit: params.limit
+    });
+  }
+  listCommunities(accountId) {
+    return this.http.get(`/v1/accounts/${accountId}/communities`);
+  }
+  /** Re-reads the account's communities from the network. */
+  syncCommunities(accountId) {
+    return this.http.post(
+      `/v1/accounts/${accountId}/communities/sync`
+    );
+  }
+  searchCommunities(accountId, q) {
+    return this.http.get(`/v1/accounts/${accountId}/communities/search`, {
+      q
+    });
+  }
+  addCommunity(accountId, input) {
+    return this.http.post(`/v1/accounts/${accountId}/communities/manual`, {
+      communityId: input.communityId,
+      name: input.name
+    });
+  }
+  /** `communityId` is the row id from `listCommunities`, not the network's id. */
+  removeCommunity(accountId, communityId) {
+    return this.http.delete(`/v1/accounts/${accountId}/communities/${communityId}`);
+  }
   /** Mints a one-time code; send `/connect <code>` to the bot in a chat to connect it. */
   createTelegramConnectCode(input = {}) {
     return this.http.post("/v1/accounts/telegram/connect-code", {
@@ -32333,6 +32426,13 @@ var AccountsResource = class {
     return this.http.put(`/v1/accounts/${id}/reddit/default-subreddit`, {
       subreddit
     });
+  }
+  /** Follows an X user from this account; `userId` is the numeric X user id. Needs `publish`. */
+  followXUser(id, userId) {
+    return this.http.post(`/v1/accounts/${id}/x/follow`, { user_id: userId });
+  }
+  unfollowXUser(id, userId) {
+    return this.http.post(`/v1/accounts/${id}/x/unfollow`, { user_id: userId });
   }
   /** Public channels, plus private ones the app was invited to. */
   listSlackChannels(id) {
@@ -32751,6 +32851,44 @@ var WorkspacesResource = class {
   get(id) {
     return this.http.get(`/v1/workspaces/${id}`);
   }
+  create(input) {
+    return this.http.post("/v1/workspaces", {
+      name: input.name,
+      type: input.type,
+      logo: input.logo,
+      website: input.website,
+      timezone: input.timezone,
+      country: input.country,
+      description: input.description,
+      language: input.language
+    });
+  }
+  update(id, input) {
+    const body = {};
+    if (input.name !== void 0) body.name = input.name;
+    if (input.type !== void 0) body.type = input.type;
+    if (input.logo !== void 0) body.logo = input.logo;
+    if (input.website !== void 0) body.website = input.website;
+    if (input.timezone !== void 0) body.timezone = input.timezone;
+    if (input.country !== void 0) body.country = input.country;
+    if (input.description !== void 0) body.description = input.description;
+    if (input.language !== void 0) body.language = input.language;
+    if (input.requireApproval !== void 0) body.requireApproval = input.requireApproval;
+    if (input.aiAltTextEnabled !== void 0) body.aiAltTextEnabled = input.aiAltTextEnabled;
+    if (input.brandColor !== void 0) body.brandColor = input.brandColor;
+    if (input.connectRedirectDomains !== void 0) {
+      body.connectRedirectDomains = input.connectRedirectDomains;
+    }
+    return this.http.put(`/v1/workspaces/${id}`, body);
+  }
+  /** Deletes the workspace and everything in it. */
+  delete(id) {
+    return this.http.delete(`/v1/workspaces/${id}`);
+  }
+  /** Follower totals per connected account. */
+  analytics(id) {
+    return this.http.get(`/v1/workspaces/${id}/analytics`);
+  }
 };
 var LabelsResource = class {
   constructor(http) {
@@ -32759,6 +32897,22 @@ var LabelsResource = class {
   http;
   list(params) {
     return this.http.get("/v1/labels", { workspace_id: params.workspaceId });
+  }
+  get(id) {
+    return this.http.get(`/v1/labels/${id}`);
+  }
+  create(input) {
+    return this.http.post("/v1/labels", {
+      workspace_id: input.workspaceId,
+      name: input.name,
+      color: input.color
+    });
+  }
+  update(id, input) {
+    return this.http.put(`/v1/labels/${id}`, { name: input.name, color: input.color });
+  }
+  delete(id) {
+    return this.http.delete(`/v1/labels/${id}`);
   }
 };
 var AiResource = class {
@@ -32786,6 +32940,17 @@ var AiResource = class {
     return this.http.post("/v1/ai/repurpose-url", input);
   }
 };
+function toArray(value) {
+  return Array.isArray(value) ? value : [value];
+}
+function listFilters(f) {
+  return {
+    account_id: f.accountId === void 0 ? void 0 : toArray(f.accountId).join(","),
+    status: f.status,
+    since: f.since,
+    sort: f.sort
+  };
+}
 var InboxResource = class {
   constructor(http) {
     this.http = http;
@@ -32796,15 +32961,11 @@ var InboxResource = class {
     return this.http.get("/v1/inbox", {
       workspace_id: params.workspaceId,
       type: params.type,
-      state: params.state,
-      platform: params.platform,
-      account_id: params.accountId,
+      ...listFilters(params),
       post_id: params.postId,
       post_external_id: params.postExternalId,
       conversation_id: params.conversationId,
       direction: params.direction,
-      q: params.q,
-      sort: params.sort,
       page: params.page,
       per_page: params.perPage
     });
@@ -32814,11 +32975,7 @@ var InboxResource = class {
     return this.http.get("/v1/inbox/posts", {
       workspace_id: params.workspaceId,
       kind: params.kind,
-      platform: params.platform,
-      account_id: params.accountId,
-      state: params.state,
-      q: params.q,
-      sort: params.sort,
+      ...listFilters(params),
       page: params.page,
       per_page: params.perPage
     });
@@ -32827,11 +32984,7 @@ var InboxResource = class {
   conversations(params = {}) {
     return this.http.get("/v1/inbox/conversations", {
       workspace_id: params.workspaceId,
-      platform: params.platform,
-      account_id: params.accountId,
-      state: params.state,
-      q: params.q,
-      sort: params.sort,
+      ...listFilters(params),
       page: params.page,
       per_page: params.perPage
     });
@@ -32856,6 +33009,13 @@ var InboxResource = class {
       post_external_id: input.postExternalId,
       conversation_id: input.conversationId
     });
+  }
+  /** Resolves every unanswered item of one type. Nothing reaches a platform. */
+  resolve(input) {
+    const body = { workspace_id: input.workspaceId, type: input.type };
+    if (input.accountId !== void 0) body.account_id = toArray(input.accountId);
+    if (input.before !== void 0) body.before = input.before;
+    return this.http.post("/v1/inbox/resolve", body);
   }
   /** Poll every inbox-capable account in the workspace now. */
   refresh(workspaceId) {
@@ -32895,6 +33055,20 @@ var InboxResource = class {
   }
   unlike(id) {
     return this.http.post(`/v1/inbox/${id}/unlike`);
+  }
+  /** Reposts the item to the account's own timeline, where `canRepost` is true (X). Needs `publish`. */
+  repost(id) {
+    return this.http.post(`/v1/inbox/${id}/repost`);
+  }
+  unrepost(id) {
+    return this.http.post(`/v1/inbox/${id}/unrepost`);
+  }
+  /** Bookmarks the item on the account, where `canBookmark` is true (X). Needs `publish`. */
+  bookmark(id) {
+    return this.http.post(`/v1/inbox/${id}/bookmark`);
+  }
+  unbookmark(id) {
+    return this.http.post(`/v1/inbox/${id}/unbookmark`);
   }
   /**
    * Votes the item up or down where the network ranks by votes (Reddit), or
@@ -33011,7 +33185,7 @@ var AdsResource = class {
     this.google = new GoogleAdsResource(http);
   }
   http;
-  /** The Search surface no other network has: keywords, assets, conversions, GAQL. */
+  /** The Search surface no other network has: bid strategies, ad schedule, conversions, GAQL. */
   google;
   /** Boosts and ads created through FoPost, with insights from their last refresh. */
   list(params = {}) {
@@ -33142,9 +33316,87 @@ var AdsResource = class {
       identity_id: params.identityId
     });
   }
-  /** Offline conversions. Emails and phone numbers are hashed before they leave FoPost. */
-  uploadConversions(input) {
-    return this.http.post("/v1/ads/conversions", input);
+  /**
+   * Conversions API. Identifiers are hashed before they leave FoPost. Pass an
+   * `idempotencyKey` to make a retry safe; `sendConversions` requires one.
+   */
+  uploadConversions(input, idempotencyKey) {
+    return this.http.request(
+      "POST",
+      "/v1/ads/conversions",
+      input,
+      void 0,
+      idempotencyKey ? { "Idempotency-Key": idempotencyKey } : void 0
+    );
+  }
+  /**
+   * Same send, but the key is required; a replay answers `replayed: true` and
+   * sends nothing. (`sendConversionEvents` is the LinkedIn conversion-rule send.)
+   */
+  sendConversions(input, idempotencyKey) {
+    if (!idempotencyKey) throw new Error("FoPost: idempotencyKey is required");
+    return this.http.request(
+      "POST",
+      "/v1/ads/conversions/events",
+      input,
+      void 0,
+      { "Idempotency-Key": idempotencyKey }
+    );
+  }
+  /** Stored batches, newest first, with hashed identifiers only. */
+  conversionEvents(params = {}) {
+    return this.http.get("/v1/ads/conversions/events", {
+      workspace_id: params.workspaceId,
+      connection_id: params.connectionId,
+      limit: params.limit
+    });
+  }
+  pixels(params) {
+    return this.http.get("/v1/ads/pixels", adAccountQuery(params));
+  }
+  createPixel(input) {
+    return this.http.post("/v1/ads/pixels", input);
+  }
+  /** `code` is the install script. */
+  getPixel(id, params) {
+    return this.http.get(`/v1/ads/pixels/${id}`, adAccountQuery(params));
+  }
+  updatePixel(id, input) {
+    return this.http.patch(`/v1/ads/pixels/${id}`, input);
+  }
+  /** Shares the pixel with another ad account under the same business portfolio. */
+  sharePixel(id, input) {
+    return this.http.post(`/v1/ads/pixels/${id}/share`, input);
+  }
+  /** Event counts over the last 28 days. */
+  pixelStats(id, params) {
+    return this.http.get(`/v1/ads/pixels/${id}/stats`, adAccountQuery(params));
+  }
+  /** Per-event match score and which identifiers reached the network. */
+  eventMatchQuality(id, params) {
+    return this.http.get(
+      `/v1/ads/pixels/${id}/match-quality`,
+      adAccountQuery(params)
+    );
+  }
+  customConversions(params) {
+    return this.http.get("/v1/ads/custom-conversions", adAccountQuery(params));
+  }
+  createCustomConversion(input) {
+    return this.http.post("/v1/ads/custom-conversions", input);
+  }
+  getCustomConversion(id, params) {
+    return this.http.get(
+      `/v1/ads/custom-conversions/${id}`,
+      adAccountQuery(params)
+    );
+  }
+  updateCustomConversion(id, input) {
+    return this.http.patch(`/v1/ads/custom-conversions/${id}`, input);
+  }
+  /** The ad account travels in the body, because the path already carries the conversion. */
+  deleteCustomConversion(id, input) {
+    return this.http.delete(`/v1/ads/custom-conversions/${id}`, input);
   }
   /** Comments on an ad, read live. Pass `nextCursor` back as `after`. */
   comments(params) {
@@ -33169,96 +33421,9 @@ var AdsResource = class {
   deleteComment(commentId, input) {
     return this.http.request("DELETE", `/v1/ads/comments/${commentId}`, input);
   }
-  /** Campaigns, ad sets and ads on one ad account, read live from Meta. */
-  accountTree(adAccountId, params) {
-    return this.http.get(`/v1/ads/accounts/${adAccountId}/tree`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. Starts paused unless `paused` is false. */
-  createCampaign(input) {
-    return this.http.post("/v1/ads/campaigns", input);
-  }
-  getCampaign(id, params) {
-    return this.http.get(`/v1/ads/campaigns/${id}`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateCampaign(id, params, input) {
-    return this.http.request(
-      "PATCH",
-      `/v1/ads/campaigns/${id}`,
-      input,
-      metaQuery(params)
-    );
-  }
-  /** Deletes it and everything beneath it on Meta. Needs the `publish` scope as well as `ads`. */
-  deleteCampaign(id, params) {
-    return this.http.request("DELETE", `/v1/ads/campaigns/${id}`, void 0, metaQuery(params));
-  }
-  /** Copies it with everything beneath it, paused unless `paused` is false. Needs `publish`. */
-  duplicateCampaign(id, params, options = {}) {
-    return this.http.request(
-      "POST",
-      `/v1/ads/campaigns/${id}/duplicate`,
-      options,
-      metaQuery(params)
-    );
-  }
-  /** Needs the `publish` scope as well as `ads`. Starts paused unless `paused` is false. */
-  createAdSet(input) {
-    return this.http.post("/v1/ads/ad-sets", input);
-  }
-  getAdSet(id, params) {
-    return this.http.get(`/v1/ads/ad-sets/${id}`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateAdSet(id, params, input) {
-    return this.http.request("PATCH", `/v1/ads/ad-sets/${id}`, input, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  deleteAdSet(id, params) {
-    return this.http.request("DELETE", `/v1/ads/ad-sets/${id}`, void 0, metaQuery(params));
-  }
-  /** Copies it with its ads, paused unless `paused` is false. Needs `publish`. */
-  duplicateAdSet(id, params, options = {}) {
-    return this.http.request("POST", `/v1/ads/ad-sets/${id}/duplicate`, options, metaQuery(params));
-  }
-  /** An ad inside an ad set. Needs `publish` as well as `ads`. Starts paused unless `paused` is false. */
-  createNetworkAd(input) {
-    return this.http.post("/v1/ads/ads", input);
-  }
-  getNetworkAd(id, params) {
-    return this.http.get(`/v1/ads/ads/${id}`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateNetworkAd(id, params, input) {
-    return this.http.request("PATCH", `/v1/ads/ads/${id}`, input, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  deleteNetworkAd(id, params) {
-    return this.http.request("DELETE", `/v1/ads/ads/${id}`, void 0, metaQuery(params));
-  }
-  /** Paused unless `paused` is false. Needs the `publish` scope as well as `ads`. */
-  duplicateNetworkAd(id, params, options = {}) {
-    return this.http.request("POST", `/v1/ads/ads/${id}/duplicate`, options, metaQuery(params));
-  }
   /** Pauses or resumes up to 50 objects; each reports its own outcome. Needs `publish`. */
   bulkSetStatus(input) {
     return this.http.post("/v1/ads/status", input);
-  }
-  creatives(params) {
-    return this.http.get("/v1/ads/creatives", {
-      ...metaQuery(params),
-      ad_account_id: params.adAccountId
-    });
-  }
-  /** Nothing runs until an ad uses it. */
-  createCreative(input) {
-    return this.http.post("/v1/ads/creatives", input);
-  }
-  getCreative(id, params) {
-    return this.http.get(`/v1/ads/creatives/${id}`, metaQuery(params));
-  }
-  deleteCreative(id, params) {
-    return this.http.request("DELETE", `/v1/ads/creatives/${id}`, void 0, metaQuery(params));
   }
   getAudience(id, params) {
     return this.http.get(`/v1/ads/audiences/${id}`, metaQuery(params));
@@ -33431,98 +33596,6 @@ var AdsResource = class {
   goals(params) {
     return this.http.get("/v1/ads/goals", metaQuery(params));
   }
-  // ─── Product catalogs ───────────────────────────────────────────
-  /** Catalogs the connection's business portfolios reach. Read live, never stored. */
-  catalogs(params) {
-    return this.http.get("/v1/ads/catalogs", metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  createCatalog(input) {
-    return this.http.post("/v1/ads/catalogs", input);
-  }
-  getCatalog(id, params) {
-    return this.http.get(`/v1/ads/catalogs/${id}`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateCatalog(id, params, input) {
-    return this.http.request(
-      "PATCH",
-      `/v1/ads/catalogs/${id}`,
-      { ...input, ...params },
-      metaQuery(params)
-    );
-  }
-  /** Deletes every product, feed and set in it. Needs `publish` as well as `ads`. */
-  deleteCatalog(id, params) {
-    return this.http.request("DELETE", `/v1/ads/catalogs/${id}`, void 0, metaQuery(params));
-  }
-  /** One page of products; pass `nextCursor` back as `after`. */
-  catalogProducts(id, params) {
-    return this.http.get(`/v1/ads/catalogs/${id}/products`, {
-      ...metaQuery(params),
-      after: params.after
-    });
-  }
-  /** Up to 500 upserts and deletes in one batch. Needs `publish` as well as `ads`. */
-  writeCatalogProducts(id, params, products) {
-    return this.http.post(`/v1/ads/catalogs/${id}/products`, {
-      ...params,
-      products
-    });
-  }
-  productFeeds(id, params) {
-    return this.http.get(`/v1/ads/catalogs/${id}/feeds`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  createProductFeed(id, input) {
-    return this.http.post(`/v1/ads/catalogs/${id}/feeds`, input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  deleteProductFeed(id, feedId, params) {
-    return this.http.request(
-      "DELETE",
-      `/v1/ads/catalogs/${id}/feeds/${feedId}`,
-      void 0,
-      metaQuery(params)
-    );
-  }
-  /** Each run the network made of the feed. */
-  feedUploads(id, feedId, params) {
-    return this.http.get(
-      `/v1/ads/catalogs/${id}/feeds/${feedId}/uploads`,
-      metaQuery(params)
-    );
-  }
-  /** Fetches the feed now. Needs the `publish` scope as well as `ads`. */
-  startFeedUpload(id, feedId, params) {
-    return this.http.post(`/v1/ads/catalogs/${id}/feeds/${feedId}/uploads`, params);
-  }
-  /** A catalog ad runs from a product set, not the whole catalog. */
-  productSets(id, params) {
-    return this.http.get(`/v1/ads/catalogs/${id}/product-sets`, metaQuery(params));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  createProductSet(id, input) {
-    return this.http.post(`/v1/ads/catalogs/${id}/product-sets`, input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateProductSet(id, setId, input) {
-    return this.http.request(
-      "PATCH",
-      `/v1/ads/catalogs/${id}/product-sets/${setId}`,
-      input,
-      metaQuery(input)
-    );
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  deleteProductSet(id, setId, params) {
-    return this.http.request(
-      "DELETE",
-      `/v1/ads/catalogs/${id}/product-sets/${setId}`,
-      void 0,
-      metaQuery(params)
-    );
-  }
   // ─── Reach and frequency ────────────────────────────────────────
   reachFrequency(params) {
     return this.http.get("/v1/ads/reach-frequency", {
@@ -33547,23 +33620,6 @@ var AdsResource = class {
   /** Needs the `publish` scope as well as `ads`. */
   cancelReachFrequency(id, input) {
     return this.http.post(`/v1/ads/reach-frequency/${id}/cancel`, input);
-  }
-  // ─── Ad Library ─────────────────────────────────────────────────
-  /**
-   * The public ad archive: ads anyone is running, by keyword or by Page.
-   * Read live on every call and stored nowhere, so an ad that stops running
-   * is simply absent from the next search.
-   */
-  adLibrary(params) {
-    return this.http.get("/v1/ads/library", {
-      ...metaQuery(params),
-      countries: params.countries.join(","),
-      q: params.q,
-      page_ids: params.pageIds?.join(","),
-      active_status: params.activeStatus,
-      limit: params.limit,
-      after: params.after
-    });
   }
   // ─── Partnership ads ────────────────────────────────────────────
   /** Creators who allowlisted this Page to run partnership ads on their posts. */
@@ -33681,39 +33737,6 @@ var GoogleAdsResource = class {
     this.http = http;
   }
   http;
-  /** Keywords on the account, or on one ad group. */
-  keywords(scope, params = {}) {
-    return this.http.get("/v1/ads/google/keywords", {
-      ...googleQuery(scope),
-      ad_group_id: params.adGroupId
-    });
-  }
-  /** Needs the `publish` scope as well as `ads`: the keyword goes live. */
-  createKeyword(input) {
-    return this.http.post("/v1/ads/google/keywords", input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateKeyword(id, input) {
-    return this.http.request("PATCH", `/v1/ads/google/keywords/${id}`, input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  deleteKeyword(id, scope) {
-    return this.http.request("DELETE", `/v1/ads/google/keywords/${id}`, scope);
-  }
-  /** Ideas from seed keywords, a landing page, or both. */
-  keywordIdeas(input) {
-    return this.http.post("/v1/ads/google/keyword-ideas", input);
-  }
-  keywordMetrics(input) {
-    return this.http.post("/v1/ads/google/keyword-metrics", input);
-  }
-  /** What people actually searched, with the metrics each term earned. */
-  searchTerms(scope, range) {
-    return this.http.get("/v1/ads/google/search-terms", {
-      ...googleQuery(scope),
-      ...range
-    });
-  }
   bidStrategies(scope) {
     return this.http.get("/v1/ads/google/bid-strategies", googleQuery(scope));
   }
@@ -33730,58 +33753,6 @@ var GoogleAdsResource = class {
   /** Replaces every slot on the campaign. Needs the `publish` scope as well as `ads`. */
   setAdSchedule(input) {
     return this.http.request("PUT", "/v1/ads/google/ad-schedule", input);
-  }
-  negativeKeywordLists(scope) {
-    return this.http.get("/v1/ads/google/negative-keywords", googleQuery(scope));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  createNegativeKeywordList(input) {
-    return this.http.post("/v1/ads/google/negative-keywords", input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  addNegativeKeywords(input) {
-    return this.http.post("/v1/ads/google/negative-keywords/keywords", input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  attachNegativeKeywordList(input) {
-    return this.http.post("/v1/ads/google/negative-keywords/attach", input);
-  }
-  /** Sitelinks, callouts and snippets, with the links that put each one under an ad. */
-  assets(scope) {
-    return this.http.get("/v1/ads/google/assets", googleQuery(scope));
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  createAsset(input) {
-    return this.http.post("/v1/ads/google/assets", input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  attachAsset(input) {
-    return this.http.post("/v1/ads/google/assets/attach", input);
-  }
-  /**
-   * Removes the links that put the asset under an ad; the asset itself is
-   * permanent on Google. Needs the `publish` scope as well as `ads`.
-   */
-  deleteAsset(id, scope) {
-    return this.http.request("DELETE", `/v1/ads/google/assets/${id}`, scope);
-  }
-  assetGroups(scope, params = {}) {
-    return this.http.get("/v1/ads/google/asset-groups", {
-      ...googleQuery(scope),
-      campaign_id: params.campaignId
-    });
-  }
-  /** Needs the `publish` scope as well as `ads`. Starts paused unless `status` says otherwise. */
-  createAssetGroup(input) {
-    return this.http.post("/v1/ads/google/asset-groups", input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  updateAssetGroup(id, input) {
-    return this.http.request("PATCH", `/v1/ads/google/asset-groups/${id}`, input);
-  }
-  /** Needs the `publish` scope as well as `ads`. */
-  deleteAssetGroup(id, scope) {
-    return this.http.request("DELETE", `/v1/ads/google/asset-groups/${id}`, scope);
   }
   /** Leads from Local Services Ads, read live and never stored. */
   localServicesLeads(scope, range) {
@@ -33808,33 +33779,6 @@ var GoogleAdsResource = class {
   uploadConversionAdjustments(input) {
     return this.http.post("/v1/ads/google/conversions/adjustments", input);
   }
-  /**
-   * Google's own read on what the account should change next. `types` narrows
-   * to the recommendation types you care about.
-   */
-  recommendations(scope, types) {
-    return this.http.get("/v1/ads/google/recommendations", {
-      ...googleQuery(scope),
-      ...types?.length ? { types: types.join(",") } : {}
-    });
-  }
-  optimizationScore(scope) {
-    return this.http.get(
-      "/v1/ads/google/optimization-score",
-      googleQuery(scope)
-    );
-  }
-  /**
-   * Applies each recommendation, which changes what the live account serves or
-   * bids. Needs the `publish` scope as well as `ads`.
-   */
-  applyRecommendations(input) {
-    return this.http.post("/v1/ads/google/recommendations/apply", input);
-  }
-  /** Hides each recommendation. Needs the `publish` scope as well as `ads`. */
-  dismissRecommendations(input) {
-    return this.http.post("/v1/ads/google/recommendations/dismiss", input);
-  }
   /** A raw read-only GAQL SELECT. Rows come back exactly as Google returns them. */
   query(input) {
     return this.http.post("/v1/ads/insights/query", input);
@@ -33849,6 +33793,9 @@ function googleQuery(scope) {
 }
 function metaQuery(params) {
   return { workspace_id: params.workspaceId, connection_id: params.connectionId };
+}
+function adAccountQuery(params) {
+  return { ...metaQuery(params), ad_account_id: params.adAccountId };
 }
 function insightsRange(params) {
   return {
@@ -33949,18 +33896,113 @@ var AnalyticsResource = class {
       days: params.days
     });
   }
+  range(params) {
+    return {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId,
+      days: params.days,
+      from: params.from,
+      to: params.to
+    };
+  }
+  /** Totals, deltas against the previous period, and a per-account breakdown. */
+  overview(params = {}) {
+    return this.http.get("/v1/analytics/overview", {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId,
+      days: params.days
+    });
+  }
+  timeSeries(params = {}) {
+    return this.http.get("/v1/analytics/time-series", this.range(params));
+  }
+  topPosts(params = {}) {
+    return this.http.get("/v1/analytics/top-posts", {
+      ...this.range(params),
+      limit: params.limit,
+      sort: params.sort,
+      label: params.label
+    });
+  }
+  /** Engagement rolled up per label. */
+  labels(params = {}) {
+    return this.http.get("/v1/analytics/labels", this.range(params));
+  }
+  postsTable(params = {}) {
+    return this.http.get("/v1/analytics/posts-table", {
+      ...this.range(params),
+      page: params.page,
+      per_page: params.perPage
+    });
+  }
+  postingStreak(params = {}) {
+    return this.http.get("/v1/analytics/posting-streak", {
+      workspace_id: params.workspaceId
+    });
+  }
+  /** Age, gender, country and city of the chosen audience, where the network reports them. */
+  demographics(params = {}) {
+    return this.http.get("/v1/analytics/demographics", {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId,
+      audience: params.audience
+    });
+  }
+  inbox(params = {}) {
+    return this.http.get("/v1/analytics/inbox", {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId,
+      days: params.days,
+      tz: params.tz
+    });
+  }
+  /** Re-reads every account and post from the networks now. */
+  collect(params = {}) {
+    return this.http.request("POST", "/v1/analytics/collect", void 0, {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId
+    });
+  }
 };
 var MediaResource = class {
   constructor(http) {
     this.http = http;
   }
   http;
+  /** The workspace media library, filtered and paged. */
+  list(params = {}) {
+    return this.http.get("/v1/media", {
+      workspace_id: params.workspaceId,
+      folder_id: params.folderId,
+      search: params.search,
+      tag: params.tag,
+      type: params.type,
+      url: params.url,
+      brand_role: params.brandRole,
+      brand_voice_id: params.brandVoiceId,
+      generation_run_id: params.generationRunId,
+      origin: params.origin,
+      shared: params.shared,
+      page: params.page,
+      per_page: params.perPage
+    });
+  }
   /** The per-file ceiling for this account, what set it, and the multipart ceiling. */
   limits(workspaceId) {
     return this.http.get("/v1/media/limits", { workspaceId });
   }
   presign(input) {
     return this.http.post("/v1/media/presign", input);
+  }
+  /** Multipart upload into the workspace library; use `uploadDirect` past the multipart ceiling. */
+  upload(input) {
+    const form = new FormData();
+    if (input.workspaceId !== void 0) form.append("workspaceId", input.workspaceId);
+    for (const f of input.files.map(normalizeFile)) {
+      const blob = f.data instanceof Blob ? f.data : new Blob([f.data], { type: f.mimeType });
+      form.append("files", blob, f.filename);
+    }
+    return this.http.post("/v1/media/upload", form);
   }
   complete(uploadId) {
     return this.http.post(`/v1/media/presign/${uploadId}/complete`);
@@ -33980,6 +34022,156 @@ var MediaResource = class {
       throw new FoPostError(text || `Upload failed: HTTP ${res.status}`, res.status);
     }
     return this.complete(presigned.uploadId);
+  }
+  /** Describes a library image and stores the result as its alt text. Uses AI credits. */
+  generateAltText(id) {
+    return this.http.post(`/v1/media/${id}/alt-text`);
+  }
+};
+var DesignsResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  /** Newest first; list results omit `document`. */
+  list(params) {
+    return this.http.get("/v1/designs", {
+      workspace_id: params.workspaceId,
+      kind: params.kind,
+      limit: params.limit,
+      offset: params.offset
+    });
+  }
+  get(id) {
+    return this.http.get(`/v1/designs/${id}`);
+  }
+  create(input) {
+    return this.http.post("/v1/designs", {
+      workspace_id: input.workspaceId,
+      kind: input.kind,
+      name: input.name,
+      document: input.document,
+      brand_voice_id: input.brandVoiceId
+    });
+  }
+  update(id, input) {
+    const body = {};
+    if (input.name !== void 0) body.name = input.name;
+    if (input.kind !== void 0) body.kind = input.kind;
+    if (input.document !== void 0) body.document = input.document;
+    if (input.createVersion !== void 0) body.create_version = input.createVersion;
+    return this.http.patch(`/v1/designs/${id}`, body);
+  }
+  delete(id) {
+    return this.http.delete(`/v1/designs/${id}`);
+  }
+  listVersions(id, params = {}) {
+    return this.http.get(`/v1/designs/${id}/versions`, {
+      include: params.includeDocument ? "document" : void 0
+    });
+  }
+  restoreVersion(id, versionId) {
+    return this.http.post(`/v1/designs/${id}/versions/${versionId}/restore`);
+  }
+  duplicate(id, input = {}) {
+    return this.http.post(`/v1/designs/${id}/duplicate`, { name: input.name });
+  }
+  /** Renders pages into the media library and answers the stored files. */
+  export(id, input) {
+    return this.http.post(`/v1/designs/${id}/export`, {
+      format: input.format,
+      page_indexes: input.pageIndexes,
+      duration_sec: input.durationSec
+    });
+  }
+  /** One new design per row, filled from this design as a template. */
+  bulk(id, input) {
+    return this.http.post(`/v1/designs/${id}/bulk`, {
+      rows: input.rows,
+      name_column: input.nameColumn
+    });
+  }
+  /** Posts that use this design's exports. */
+  posts(id) {
+    return this.http.get(`/v1/designs/${id}/posts`);
+  }
+  /** Splits text into slide copy; nothing is saved. Uses AI credits. */
+  textToSlides(input) {
+    return this.http.post("/v1/designs/text-to-slides", {
+      workspace_id: input.workspaceId,
+      text: input.text,
+      post_id: input.postId,
+      max_slides: input.maxSlides,
+      brand_voice_id: input.brandVoiceId
+    });
+  }
+  fromPost(input) {
+    return this.http.post("/v1/designs/from-post", {
+      workspace_id: input.workspaceId,
+      text: input.text,
+      post_id: input.postId,
+      style: input.style,
+      preset: input.preset,
+      account_id: input.accountId,
+      carousel: input.carousel,
+      name: input.name,
+      brand_voice_id: input.brandVoiceId
+    });
+  }
+};
+var FontsResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  /** Without a workspace, `uploaded` is empty. */
+  list(params = {}) {
+    return this.http.get("/v1/fonts", { workspace_id: params.workspaceId });
+  }
+  /** Multipart upload of one font file, up to 5 MB. */
+  upload(input) {
+    const form = new FormData();
+    form.append("workspace_id", input.workspaceId);
+    const f = normalizeFile(input.file);
+    const blob = f.data instanceof Blob ? f.data : new Blob([f.data], { type: f.mimeType });
+    form.append("file", blob, f.filename);
+    if (input.family !== void 0) form.append("family", input.family);
+    if (input.weight !== void 0) form.append("weight", String(input.weight));
+    if (input.style !== void 0) form.append("style", input.style);
+    return this.http.post("/v1/fonts", form);
+  }
+  delete(id) {
+    return this.http.delete(`/v1/fonts/${id}`);
+  }
+};
+var VideoEditsResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  /** Every operation and whether it can run on this deployment. */
+  ops() {
+    return this.http.get("/v1/video-edits/ops");
+  }
+  list(params = {}) {
+    return this.http.get("/v1/video-edits", {
+      workspace_id: params.workspaceId,
+      media_id: params.mediaId,
+      limit: params.limit
+    });
+  }
+  /** Queues the job; poll `get` until `status` is `succeeded` or `failed`. */
+  create(input) {
+    return this.http.post("/v1/video-edits", {
+      workspace_id: input.workspaceId,
+      media_id: input.mediaId,
+      operations: input.operations
+    });
+  }
+  get(id, params = {}) {
+    return this.http.get(`/v1/video-edits/${id}`, {
+      workspace_id: params.workspaceId
+    });
   }
 };
 var ContactsResource = class {
@@ -34367,137 +34559,24 @@ var GoogleBusinessResource = class {
     });
   }
 };
-var BlogResource = class {
+var XResource = class {
   constructor(http) {
     this.http = http;
   }
   http;
-  getSettings(workspaceId) {
-    return this.http.get("/v1/blog/settings", { workspace_id: workspaceId });
-  }
-  /** `website_secret` is set only on the call that first sets `websiteUrl`. */
-  updateSettings(workspaceId, patch) {
-    return this.http.patch("/v1/blog/settings", { workspaceId, ...patch });
-  }
-  /** Issues a new website secret; the old one stops verifying at once. */
-  rotateWebsiteSecret(workspaceId) {
-    return this.http.post("/v1/blog/settings/website-secret", {
-      workspaceId
+  /** One X post by its numeric id; 404 when X has no such post. */
+  getPost(postId, accountId) {
+    return this.http.get(`/v1/x/posts/${encodeURIComponent(postId)}`, {
+      account_id: accountId
     });
   }
-  /** Sends a signed `article.test` delivery to `websiteUrl`. A refusal throws a 502 `website_test_failed`. */
-  testWebsite(workspaceId) {
-    return this.http.post("/v1/blog/settings/website-test", { workspaceId });
-  }
-  listKeywords(workspaceId, params = {}) {
-    return this.http.get("/v1/blog/keywords", {
-      workspace_id: workspaceId,
-      status: Array.isArray(params.status) ? params.status.join(",") : params.status,
-      limit: params.limit
-    });
-  }
-  /** About 10 search terms from the blog goal and topics; pass `seeds` to refine them. 402 on an empty balance. */
-  suggestSeeds(workspaceId, input = {}) {
-    return this.http.post("/v1/blog/keywords/suggest", {
-      workspaceId,
-      seeds: input.seeds,
-      prompt: input.prompt
-    });
-  }
-  /**
-   * Queues keyword research; results land as `suggested` keywords and the calendar is untouched.
-   * Follow the run in `plan_run` on the settings. 402 on an empty balance.
-   */
-  planKeywords(workspaceId, input = {}) {
-    return this.http.post("/v1/blog/keywords/plan", {
-      workspaceId,
-      seeds: input.seeds
-    });
-  }
-  addKeyword(workspaceId, input) {
-    return this.http.post("/v1/blog/keywords", {
-      workspaceId,
-      keyword: input.keyword,
-      plannedFor: input.plannedFor
-    });
-  }
-  /** Setting `status: 'planned'` picks the keyword; it takes the next free date. */
-  updateKeyword(workspaceId, id, patch) {
-    return this.http.request(
-      "PATCH",
-      `/v1/blog/keywords/${id}`,
-      { status: patch.status, plannedFor: patch.plannedFor },
-      { workspace_id: workspaceId }
-    );
-  }
-  deleteKeyword(workspaceId, id) {
-    return this.http.request("DELETE", `/v1/blog/keywords/${id}`, void 0, {
-      workspace_id: workspaceId
-    });
-  }
-  listArticles(workspaceId, params = {}) {
-    return this.http.get("/v1/blog/articles", {
-      workspace_id: workspaceId,
-      status: Array.isArray(params.status) ? params.status.join(",") : params.status,
-      limit: params.limit
-    });
-  }
-  /** Queues the writer; poll `getArticle` until `status` leaves `queued`/`writing`. 402 on an empty balance. */
-  requestArticle(workspaceId, input) {
-    return this.http.post("/v1/blog/articles", {
-      workspaceId,
-      title: input.title,
-      keyword: input.keyword,
-      keywordId: input.keywordId,
-      instructions: input.instructions
-    });
-  }
-  getArticle(workspaceId, id) {
-    return this.http.get(`/v1/blog/articles/${id}`, { workspace_id: workspaceId });
-  }
-  /** Only a draft, in-review, scheduled, failed or rejected article can be edited; anything else answers 409 `invalid_state`. */
-  updateArticle(workspaceId, id, patch) {
-    return this.http.request(
-      "PATCH",
-      `/v1/blog/articles/${id}`,
-      {
-        title: patch.title,
-        slug: patch.slug,
-        excerpt: patch.excerpt,
-        metaTitle: patch.metaTitle,
-        metaDescription: patch.metaDescription,
-        bodyMarkdown: patch.bodyMarkdown,
-        tags: patch.tags,
-        publishAt: patch.publishAt
-      },
-      { workspace_id: workspaceId }
-    );
-  }
-  regenerateArticle(workspaceId, id) {
-    return this.http.request("POST", `/v1/blog/articles/${id}/regenerate`, void 0, {
-      workspace_id: workspaceId
-    });
-  }
-  /** Moves a draft, failed or rejected article to `in_review`; 409 from any other state. */
-  submitArticle(workspaceId, id) {
-    return this.http.request("POST", `/v1/blog/articles/${id}/submit`, void 0, {
-      workspace_id: workspaceId
-    });
-  }
-  /** The article must be `in_review` (a draft answers 409 until submitted); 409 `no_target` when the settings name nowhere to publish. */
-  publishArticle(workspaceId, id) {
-    return this.http.request("POST", `/v1/blog/articles/${id}/publish`, void 0, {
-      workspace_id: workspaceId
-    });
-  }
-  rejectArticle(workspaceId, id) {
-    return this.http.request("POST", `/v1/blog/articles/${id}/reject`, void 0, {
-      workspace_id: workspaceId
-    });
-  }
-  deleteArticle(workspaceId, id) {
-    return this.http.request("DELETE", `/v1/blog/articles/${id}`, void 0, {
-      workspace_id: workspaceId
+  /** Recent search; page with `meta.nextToken`. */
+  search(params) {
+    return this.http.get("/v1/x/search", {
+      account_id: params.accountId,
+      q: params.q,
+      max_results: params.maxResults,
+      next_token: params.nextToken
     });
   }
 };
@@ -34747,6 +34826,230 @@ var WhatsappResource = class {
     });
   }
 };
+var QueueResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  listSlots(params) {
+    return this.http.get("/v1/queue/slots", { workspace_id: params.workspaceId });
+  }
+  createSlot(input) {
+    return this.http.post("/v1/queue/slots", {
+      workspace_id: input.workspaceId,
+      account_id: input.accountId,
+      weekday: input.weekday,
+      time: input.time,
+      timezone: input.timezone
+    });
+  }
+  /** Posts already in the slot move with it and come back in `moved`. */
+  updateSlot(id, input) {
+    const body = {};
+    if (input.accountId !== void 0) body.account_id = input.accountId;
+    if (input.weekday !== void 0) body.weekday = input.weekday;
+    if (input.time !== void 0) body.time = input.time;
+    if (input.timezone !== void 0) body.timezone = input.timezone;
+    return this.http.put(`/v1/queue/slots/${id}`, body);
+  }
+  deleteSlot(id) {
+    return this.http.delete(`/v1/queue/slots/${id}`);
+  }
+  /** The next free slot, or null when no slot applies. */
+  next(params) {
+    return this.http.get("/v1/queue/next", {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId
+    });
+  }
+  /** The upcoming free slots as ISO timestamps. */
+  preview(params) {
+    return this.http.get("/v1/queue/preview", {
+      workspace_id: params.workspaceId,
+      account_id: params.accountId,
+      count: params.count
+    });
+  }
+};
+var ConnectSessionsResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  create(input) {
+    return this.http.post("/v1/connect-sessions", {
+      workspaceId: input.workspaceId,
+      externalUserId: input.externalUserId,
+      platforms: input.platforms,
+      redirectUrl: input.redirectUrl,
+      branding: input.branding === void 0 ? void 0 : { name: input.branding.name, logoUrl: input.branding.logoUrl }
+    });
+  }
+  get(id) {
+    return this.http.get(`/v1/connect-sessions/${id}`);
+  }
+};
+var LogsResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  /** API request log, newest first, with an error summary over the window. */
+  list(params = {}) {
+    return this.http.get("/v1/logs", {
+      workspace_id: params.workspaceId,
+      days: params.days,
+      status: params.status,
+      method: params.method,
+      status_code: params.statusCode,
+      platform: params.platform,
+      route: params.route,
+      q: params.q,
+      limit: params.limit,
+      before: params.before
+    });
+  }
+};
+var WebhooksResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  list() {
+    return this.http.get("/v1/webhooks");
+  }
+  /** The answer carries `secret` once; verify deliveries with `webhooks.verify`. */
+  create(input) {
+    return this.http.post("/v1/webhooks", {
+      workspaceId: input.workspaceId,
+      name: input.name,
+      url: input.url,
+      events: input.events,
+      secret: input.secret,
+      headers: input.headers
+    });
+  }
+  update(id, input) {
+    const body = {};
+    if (input.name !== void 0) body.name = input.name;
+    if (input.url !== void 0) body.url = input.url;
+    if (input.events !== void 0) body.events = input.events;
+    if (input.active !== void 0) body.active = input.active;
+    if (input.secret !== void 0) body.secret = input.secret;
+    if (input.headers !== void 0) body.headers = input.headers;
+    return this.http.put(`/v1/webhooks/${id}`, body);
+  }
+  delete(id) {
+    return this.http.delete(`/v1/webhooks/${id}`);
+  }
+  /** Sends a test event to the endpoint. */
+  test(id) {
+    return this.http.post(`/v1/webhooks/${id}/test`);
+  }
+  deliveries(id, params = {}) {
+    return this.http.get(`/v1/webhooks/${id}/deliveries`, {
+      status: params.status,
+      limit: params.limit
+    });
+  }
+  /** One delivery with the payload that was sent. */
+  getDelivery(id, deliveryId) {
+    return this.http.get(`/v1/webhooks/${id}/deliveries/${deliveryId}`);
+  }
+  /** Sends the same payload again under the same delivery key. */
+  redeliver(id, deliveryId) {
+    return this.http.post(`/v1/webhooks/${id}/deliveries/${deliveryId}/redeliver`);
+  }
+};
+var AutomationsResource = class {
+  constructor(http) {
+    this.http = http;
+  }
+  http;
+  list() {
+    return this.http.get("/v1/automations");
+  }
+  get(id) {
+    return this.http.get(`/v1/automations/${id}`);
+  }
+  /** An `api_webhook` automation answers with `secret` once. */
+  create(input) {
+    return this.http.post("/v1/automations", {
+      workspaceId: input.workspaceId,
+      ...automationBody(input)
+    });
+  }
+  update(id, input) {
+    return this.http.put(`/v1/automations/${id}`, automationBody(input));
+  }
+  delete(id) {
+    return this.http.delete(`/v1/automations/${id}`);
+  }
+  toggle(id) {
+    return this.http.post(`/v1/automations/${id}/toggle`);
+  }
+  stats() {
+    return this.http.get("/v1/automations/stats");
+  }
+  /** Fires an `api_webhook` trigger with this payload as the event. */
+  trigger(id, payload = {}) {
+    return this.http.post(`/v1/automations/${id}/trigger`, payload);
+  }
+  listVersions(id, params = {}) {
+    return this.http.get(`/v1/automations/${id}/versions`, {
+      page: params.page,
+      per_page: params.perPage
+    });
+  }
+  getVersion(id, version) {
+    return this.http.get(`/v1/automations/${id}/versions/${version}`);
+  }
+  /** Makes that version's graph the current one, as a new version. */
+  restoreVersion(id, version) {
+    return this.http.post(`/v1/automations/${id}/versions/${version}/restore`);
+  }
+  listRuns(id, params = {}) {
+    return this.http.get(`/v1/automations/${id}/runs`, {
+      page: params.page,
+      per_page: params.perPage
+    });
+  }
+  getRun(id, runId) {
+    return this.http.get(`/v1/automations/${id}/runs/${runId}`);
+  }
+};
+function automationBody(input) {
+  const body = {};
+  if (input.name !== void 0) body.name = input.name;
+  if (input.description !== void 0) body.description = input.description;
+  if (input.triggerType !== void 0) body.triggerType = input.triggerType;
+  if (input.triggerConfig !== void 0) body.triggerConfig = input.triggerConfig;
+  if (input.active !== void 0) body.active = input.active;
+  if (input.steps !== void 0) {
+    body.steps = input.steps.map((s) => ({
+      actionType: s.actionType,
+      actionConfig: s.actionConfig
+    }));
+  }
+  if (input.graph !== void 0) {
+    body.graph = {
+      nodes: input.graph.nodes.map((n) => ({
+        id: n.id,
+        kind: n.kind,
+        label: n.label,
+        config: n.config,
+        layout: n.layout
+      })),
+      edges: input.graph.edges.map((e) => ({
+        id: e.id,
+        source: e.source,
+        sourceHandle: e.sourceHandle,
+        target: e.target
+      }))
+    };
+  }
+  return body;
+}
 
 
 ;// CONCATENATED MODULE: external "node:fs"

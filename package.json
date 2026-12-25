@@ -1,6 +1,6 @@
 {
   "name": "fopost-github-action",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Official GitHub Action for FoPost. Create, schedule, and publish social posts from a workflow.",
   "license": "MIT",
@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@actions/core": "^1.11.1",
-    "@fopost/sdk": "^0.6.0"
+    "@fopost/sdk": "^0.9.1"
   },
   "devDependencies": {
     "@types/node": "^20.19.0",
